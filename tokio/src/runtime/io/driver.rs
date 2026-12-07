@@ -5,6 +5,7 @@ cfg_signal_internal_and_unix! {
 cfg_io_uring! {
     mod uring;
     use uring::UringContext;
+    pub(crate) use uring::RegisterResult;
     use crate::sync::OnceCell;
 }
 
@@ -15,10 +16,10 @@ use crate::runtime::driver;
 use crate::runtime::io::registration_set;
 use crate::runtime::io::{IoDriverMetrics, RegistrationSet, ScheduledIo};
 
+use crate::loom::sync::Arc;
 use mio::event::Source;
 use std::fmt;
 use std::io;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// I/O driver, backed by Mio.
@@ -195,7 +196,21 @@ impl Driver {
 
         // Block waiting for an event to happen, peeling out how many events
         // happened.
-        match self.poll.poll(events, max_wait) {
+        #[cfg(not(all(
+            target_os = "emscripten",
+            not(target_feature = "atomics"),
+            feature = "rt"
+        )))]
+        let polled = self.poll.poll(events, max_wait);
+        #[cfg(all(
+            target_os = "emscripten",
+            not(target_feature = "atomics"),
+            feature = "rt"
+        ))]
+        let polled =
+            crate::runtime::jspi::io_wait(max_wait, |max_wait| self.poll.poll(events, max_wait));
+
+        match polled {
             Ok(()) => {}
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
             #[cfg(target_os = "wasi")]
@@ -217,16 +232,12 @@ impl Driver {
                 self.signal_ready = true;
             } else {
                 let ready = Ready::from_mio(event);
-                let ptr = super::EXPOSE_IO.from_exposed_addr(token.0);
 
                 // Safety: we ensure that the pointers used as tokens are not freed
                 // until they are both deregistered from mio **and** we know the I/O
                 // driver is not concurrently polling. The I/O driver holds ownership of
                 // an `Arc<ScheduledIo>` so we can safely cast this to a ref.
-                let io: &ScheduledIo = unsafe { &*ptr };
-
-                io.set_readiness(Tick::Set, |curr| curr | ready);
-                io.wake(ready);
+                unsafe { dispatch_event(token, ready) };
 
                 ready_count += 1;
             }
@@ -346,6 +357,23 @@ impl Handle {
     }
 }
 
+/// Dispatches an event received from the poller to the corresponding `ScheduledIo`.
+///
+/// # Safety
+///
+/// `token` must have been obtained from `ScheduledIo::token()`, and that
+/// `ScheduledIo` must remain alive throughout this call. The I/O driver ensures
+/// that pending registrations are not freed until after event dispatch completes.
+pub(super) unsafe fn dispatch_event(token: mio::Token, ready: Ready) {
+    let ptr = super::EXPOSE_IO.from_exposed_addr(token.0);
+
+    // SAFETY: the caller guarantees that the token refers to a live `ScheduledIo`.
+    let io: &ScheduledIo = unsafe { &*ptr };
+
+    io.set_readiness(Tick::Set, |curr| curr | ready);
+    io.wake(ready);
+}
+
 impl fmt::Debug for Handle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Handle")
@@ -361,7 +389,15 @@ impl Direction {
     }
 }
 
-#[cfg(all(test, unix, feature = "net", not(loom), not(miri)))]
+// Node has no `socketpair(2)`.
+#[cfg(all(
+    test,
+    unix,
+    feature = "net",
+    not(loom),
+    not(miri),
+    not(target_os = "emscripten")
+))]
 mod tests {
     use super::*;
     use std::io::Write;

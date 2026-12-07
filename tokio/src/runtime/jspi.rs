@@ -5,9 +5,9 @@
 //! timer at the deadline or by [`unpark`] from a later activation (a host
 //! callback entering tokio). Both the runtime driver and the thread parker
 //! behind `blocking_recv` and friends park through here, so neither needs the
-//! `rt` feature. The runtime stays entered while parked, so a `block_on` from
-//! another activation on the thread during the park panics as a nested
-//! runtime.
+//! `rt` feature; with `net`, Emscripten's `epoll_wait` suspends as well. The
+//! runtime stays entered while parked, so a `block_on` from another
+//! activation on the thread during the park panics as a nested runtime.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -20,10 +20,27 @@ type Promise = *mut c_void;
 
 const EM_PROMISE_FULFILL: i32 = 0;
 
+/// Minimum Emscripten version required for JSPI (`emscripten#27720` fixed
+/// `emscripten_clear_timeout` and `emscripten_clear_immediate` keep-alive
+/// handling in 6.0.10).
+const MIN_EMSCRIPTEN_VERSION: (u32, u32, u32) = (6, 0, 10);
+
+#[repr(C)]
+struct UtsName {
+    sysname: [u8; 65],
+    nodename: [u8; 65],
+    release: [u8; 65],
+    version: [u8; 65],
+    machine: [u8; 65],
+    domainname: [u8; 65],
+}
+
 extern "C" {
     /// Reports the `ASYNCIFY` build mode: 0 = none, 1 = legacy `Asyncify`,
     /// 2 = JSPI. Only mode 2 supports suspension.
     fn emscripten_has_asyncify() -> i32;
+
+    fn uname(buf: *mut UtsName) -> i32;
 
     fn emscripten_promise_create() -> Promise;
     fn emscripten_promise_destroy(promise: Promise);
@@ -62,11 +79,69 @@ extern "C-unwind" {
     fn emscripten_promise_await(promise: Promise) -> SettledResult;
 }
 
+#[derive(Copy, Clone)]
+enum JspiState {
+    Disabled,
+    Enabled,
+    UnsupportedVersion(u32, u32, u32),
+}
+
+fn emscripten_version() -> Option<(u32, u32, u32)> {
+    let mut uts = UtsName {
+        sysname: [0; 65],
+        nodename: [0; 65],
+        release: [0; 65],
+        version: [0; 65],
+        machine: [0; 65],
+        domainname: [0; 65],
+    };
+    // SAFETY: `uts` is a valid `struct utsname` buffer. Emscripten's `uname`
+    // populates `uts.release` with `"__EMSCRIPTEN_MAJOR__.__EMSCRIPTEN_MINOR__.__EMSCRIPTEN_TINY__"`.
+    if unsafe { uname(&mut uts) } != 0 {
+        return None;
+    }
+    let len = uts
+        .release
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(uts.release.len());
+    let release = std::str::from_utf8(&uts.release[..len]).ok()?;
+    let mut parts = release.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let tiny = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, tiny))
+}
+
+fn detect_jspi() -> JspiState {
+    // SAFETY: an Emscripten libc query with no arguments and no side effects.
+    if unsafe { emscripten_has_asyncify() } != 2 {
+        return JspiState::Disabled;
+    }
+    match emscripten_version() {
+        Some((major, minor, tiny)) if (major, minor, tiny) < MIN_EMSCRIPTEN_VERSION => {
+            JspiState::UnsupportedVersion(major, minor, tiny)
+        }
+        // All existing versions use `major.minor.tiny`, so an unrecognised
+        // format is assumed to be a newer version.
+        _ => JspiState::Enabled,
+    }
+}
+
 /// Whether JSPI suspension is available: linked with `-sJSPI`.
 pub(crate) fn jspi_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    // SAFETY: an Emscripten libc query with no arguments and no side effects.
-    *ENABLED.get_or_init(|| unsafe { emscripten_has_asyncify() == 2 })
+    static STATE: OnceLock<JspiState> = OnceLock::new();
+    match *STATE.get_or_init(detect_jspi) {
+        JspiState::Disabled => false,
+        JspiState::Enabled => true,
+        JspiState::UnsupportedVersion(major, minor, tiny) => panic!(
+            "cannot use JSPI on wasm32-unknown-emscripten with Emscripten \
+             {major}.{minor}.{tiny}: Emscripten 6.0.10 or later is required"
+        ),
+    }
 }
 
 /// The promise a parked activation is suspended on, null while not parked.
@@ -182,5 +257,55 @@ pub(crate) fn unpark(slot: &Slot) {
         // already-settled promise is a no-op, so a race with the timer is
         // harmless. Does not suspend.
         unsafe { emscripten_promise_resolve(promise, EM_PROMISE_FULFILL, ptr::null_mut()) }
+    }
+}
+
+/// Suspend the owning activation for `dur` on a host timer, with nothing to
+/// unpark it: a park on a slot no parker owns.
+#[cfg(all(feature = "rt", feature = "net"))]
+pub(crate) fn sleep(dur: Duration) {
+    park(&Slot::new(), Some(dur));
+}
+
+/// The I/O driver's `epoll_wait` of `max_wait` (`None` = no deadline) as a
+/// park. `wait` runs the `epoll_wait` with the timeout it is given.
+///
+/// Under JSPI a non-zero wait suspends on the host loop until readiness or
+/// the deadline, but a zero-timeout `epoll_wait` is a synchronous probe, and
+/// the host loop is the only producer of readiness, so the scheduler's
+/// maintenance park would never let Node deliver socket events. Yield a
+/// host turn first, as the zero-duration `ParkThread` park does.
+///
+/// The real wait is a suspension like [`park`]'s, and clears the scheduler
+/// context for the same reason: a host activation entering tokio meanwhile
+/// must wake the driver through the reactor, not the on-runtime shortcut.
+/// The zero-timeout probe never suspends, and the host turn before it goes
+/// through [`park`].
+///
+/// Without JSPI `epoll_wait` cannot block and returns at once, so a timed
+/// wait spins to its deadline before probing and a wait with no deadline
+/// panics, as `ParkThread` does.
+#[cfg(all(feature = "rt", feature = "net"))]
+pub(crate) fn io_wait<R>(
+    max_wait: Option<Duration>,
+    wait: impl FnOnce(Option<Duration>) -> R,
+) -> R {
+    if jspi_enabled() {
+        if max_wait == Some(Duration::ZERO) {
+            sleep(Duration::ZERO);
+            return wait(max_wait);
+        }
+        let _scheduler = crate::runtime::context::clear_scheduler();
+        return wait(max_wait);
+    }
+    match max_wait {
+        Some(dur) => {
+            std::thread::sleep(dur);
+            wait(Some(Duration::ZERO))
+        }
+        None => panic!(
+            "cannot block on wasm32-unknown-emscripten: waiting for I/O \
+             readiness needs the build to link `-sJSPI`"
+        ),
     }
 }

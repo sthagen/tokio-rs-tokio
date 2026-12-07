@@ -72,7 +72,8 @@ pub(crate) use self::impl_aix::get_peer_cred;
     target_os = "fuchsia",
     target_os = "hurd",
     target_os = "nuttx",
-    target_os = "vita"
+    target_os = "vita",
+    target_os = "emscripten"
 ))]
 pub(crate) use self::impl_noproc::get_peer_cred;
 
@@ -408,18 +409,18 @@ pub(crate) mod impl_aix {
     target_os = "fuchsia",
     target_os = "hurd",
     target_os = "nuttx",
-    target_os = "vita"
+    target_os = "vita",
+    target_os = "emscripten"
 ))]
 pub(crate) mod impl_noproc {
     use crate::net::unix::UnixStream;
     use std::io;
 
     pub(crate) fn get_peer_cred(_sock: &UnixStream) -> io::Result<super::UCred> {
-        Ok(super::UCred {
-            uid: 0,
-            gid: 0,
-            pid: None,
-        })
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "SO_PEERCRED is not available on this target",
+        ))
     }
 }
 
